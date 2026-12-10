@@ -126,6 +126,17 @@ def _extract_cache_usage_fields(usage: Optional[Dict[str, Any]]) -> Dict[str, in
     return extracted
 
 
+def _extract_credits_used(usage: Any) -> Optional[float]:
+    if isinstance(usage, (int, float)) and not isinstance(usage, bool):
+        return float(usage)
+    if isinstance(usage, dict):
+        for key in ("credits_used", "usage"):
+            value = usage.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return float(value)
+    return None
+
+
 async def stream_kiro_to_anthropic(
     response: httpx.Response,
     model: str,
@@ -135,7 +146,9 @@ async def stream_kiro_to_anthropic(
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
     request_system: Optional[Any] = None,
-    conversation_id: Optional[str] = None
+    conversation_id: Optional[str] = None,
+    telemetry_out: Optional[Dict[str, Any]] = None,
+    request_start: Optional[float] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Generator for converting Kiro stream to Anthropic SSE format.
@@ -197,6 +210,9 @@ async def stream_kiro_to_anthropic(
     # Track context usage for token calculation
     context_usage_percentage: Optional[float] = None
     upstream_cache_usage: Dict[str, int] = {}
+    credits_used: Optional[float] = None
+    stream_start = request_start if request_start is not None else time.monotonic()
+    first_token_time: Optional[float] = None
     
     # Track truncated tool calls for recovery
     truncated_tools: List[Dict[str, Any]] = []
@@ -221,6 +237,8 @@ async def stream_kiro_to_anthropic(
         })
         
         async for event in parse_kiro_stream(response, first_token_timeout):
+            if first_token_time is None and event.type in ("content", "thinking", "tool_use"):
+                first_token_time = time.monotonic()
             if event.type == "content":
                 content = event.content or ""
                 full_content += content
@@ -520,7 +538,10 @@ async def stream_kiro_to_anthropic(
             
             elif event.type == "context_usage" and event.context_usage_percentage is not None:
                 context_usage_percentage = event.context_usage_percentage
-            elif event.type == "usage" and event.usage:
+            elif event.type == "usage" and event.usage is not None:
+                extracted_credits = _extract_credits_used(event.usage)
+                if extracted_credits is not None:
+                    credits_used = extracted_credits
                 upstream_cache_usage.update(_extract_cache_usage_fields(event.usage))
         
         # Track completion signals for truncation detection
@@ -625,6 +646,7 @@ async def stream_kiro_to_anthropic(
         output_tokens = count_tokens(full_content + full_thinking_content)
         
         # Calculate total tokens from context usage if available
+        input_token_source = "estimate"
         if context_usage_percentage is not None:
             prompt_tokens, _, prompt_source, _ = calculate_tokens_from_context_usage(
                 context_usage_percentage, output_tokens, model_cache, model
@@ -633,6 +655,7 @@ async def stream_kiro_to_anthropic(
             # Only override local estimate when upstream context usage is available
             if prompt_source != "unknown":
                 input_tokens = prompt_tokens
+                input_token_source = "kiro_context_usage"
         
         # Determine stop reason (truncation has highest priority)
         if content_was_truncated:
@@ -643,10 +666,26 @@ async def stream_kiro_to_anthropic(
             stop_reason = "end_turn"
         
         # Send message_delta with stop_reason and usage
-        usage_payload = {
+        usage_payload: Dict[str, Any] = {
             "output_tokens": output_tokens
         }
+        if input_token_source == "kiro_context_usage":
+            usage_payload["input_tokens"] = input_tokens
         usage_payload.update(upstream_cache_usage)
+
+        if telemetry_out is not None:
+            telemetry_out.update({
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": input_tokens + output_tokens,
+                "input_token_source": input_token_source,
+                "context_usage_percentage": context_usage_percentage,
+                "credits_used": credits_used,
+                "ttft_ms": round((first_token_time - stream_start) * 1000, 1) if first_token_time is not None else None,
+                "tool_calls_count": len(tool_blocks),
+                "stop_reason": stop_reason,
+                "truncated": content_was_truncated,
+            })
 
         yield format_sse_event("message_delta", {
             "type": "message_delta",
@@ -725,7 +764,8 @@ async def collect_anthropic_response(
     auth_manager: "KiroAuthManager",
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
-    request_system: Optional[Any] = None
+    request_system: Optional[Any] = None,
+    telemetry_out: Optional[Dict[str, Any]] = None,
 ) -> dict:
     """
     Collect full response from Kiro stream in Anthropic format.
@@ -760,6 +800,7 @@ async def collect_anthropic_response(
     # Collect stream result
     result = await collect_stream_to_result(response)
     upstream_cache_usage = _extract_cache_usage_fields(result.usage)
+    credits_used = _extract_credits_used(result.usage)
     
     # Build content blocks
     content_blocks = []
@@ -807,6 +848,7 @@ async def collect_anthropic_response(
     output_tokens = count_tokens(result.content + result.thinking_content)
     
     # Calculate from context usage if available
+    input_token_source = "estimate"
     if result.context_usage_percentage is not None:
         prompt_tokens, _, prompt_source, _ = calculate_tokens_from_context_usage(
             result.context_usage_percentage, output_tokens, model_cache, model
@@ -814,6 +856,7 @@ async def collect_anthropic_response(
         # Don't override fallback when context_usage=0% (returns source="unknown")
         if prompt_source != "unknown":
             input_tokens = prompt_tokens
+            input_token_source = "kiro_context_usage"
     
     # Detect content truncation (missing completion signals)
     stream_completed_normally = result.context_usage_percentage is not None
@@ -851,6 +894,20 @@ async def collect_anthropic_response(
     }
     usage_payload.update(upstream_cache_usage)
 
+    if telemetry_out is not None:
+        telemetry_out.update({
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+            "input_token_source": input_token_source,
+            "context_usage_percentage": result.context_usage_percentage,
+            "credits_used": credits_used,
+            "ttft_ms": None,
+            "tool_calls_count": len(result.tool_calls),
+            "stop_reason": stop_reason,
+            "truncated": content_was_truncated,
+        })
+
     return {
         "id": message_id,
         "type": "message",
@@ -873,7 +930,9 @@ async def stream_with_first_token_retry_anthropic(
     first_token_timeout: float = FIRST_TOKEN_TIMEOUT,
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
-    request_system: Optional[Any] = None
+    request_system: Optional[Any] = None,
+    telemetry_out: Optional[Dict[str, Any]] = None,
+    request_start: Optional[float] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Streaming with automatic retry on first token timeout for Anthropic API.
@@ -934,6 +993,8 @@ async def stream_with_first_token_retry_anthropic(
             request_messages=request_messages,
             request_tools=request_tools,
             request_system=request_system,
+            telemetry_out=telemetry_out,
+            request_start=request_start,
         ):
             yield chunk
     

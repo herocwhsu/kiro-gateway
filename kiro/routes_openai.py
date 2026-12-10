@@ -27,6 +27,7 @@ Contains all API endpoints:
 """
 
 import json
+import time
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security
@@ -50,6 +51,7 @@ from kiro.model_resolver import ModelResolver
 from kiro.converters_openai import build_kiro_payload
 from kiro.streaming_openai import stream_kiro_to_openai, collect_stream_response, stream_with_first_token_retry
 from kiro.http_client import KiroHttpClient
+from kiro.telemetry import build_usage_event, record_usage
 from kiro.utils import generate_conversation_id
 from kiro.config import WEB_SEARCH_ENABLED
 from kiro.mcp_tools import handle_native_web_search
@@ -176,7 +178,9 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
     Raises:
         HTTPException: On validation or API errors
     """
-    logger.info(f"Request to /v1/chat/completions (model={request_data.model}, stream={request_data.stream})")
+    request_start = time.monotonic()
+    endpoint_path = request.url.path or "/v1/chat/completions"
+    logger.info(f"Request to {endpoint_path} (model={request_data.model}, stream={request_data.stream})")
     
     # Note: prepare_new_request() and log_request_body() are now called by DebugLoggerMiddleware
     # This ensures debug logging works even for requests that fail Pydantic validation (422 errors)
@@ -372,6 +376,7 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                     
                     if request_data.stream:
                         # Streaming mode
+                        telemetry_data = {}
                         async def stream_wrapper():
                             streaming_error = None
                             client_disconnected = False
@@ -389,7 +394,9 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                                     auth_manager=auth_manager,
                                     initial_response=response,
                                     request_messages=messages_for_tokenizer,
-                                    request_tools=tools_for_tokenizer
+                                    request_tools=tools_for_tokenizer,
+                                    telemetry_out=telemetry_data,
+                                    request_start=request_start,
                                 ):
                                     yield chunk
                             except GeneratorExit:
@@ -404,14 +411,48 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                                 raise
                             finally:
                                 await http_client.close()
+                                duration_ms = (time.monotonic() - request_start) * 1000
                                 if streaming_error:
                                     error_type = type(streaming_error).__name__
                                     error_msg = str(streaming_error) if str(streaming_error) else "(empty message)"
-                                    logger.error(f"HTTP 500 - POST /v1/chat/completions (streaming) - [{error_type}] {error_msg[:100]}")
+                                    logger.error(f"HTTP 500 - POST {endpoint_path} (streaming) - [{error_type}] {error_msg[:100]}")
+                                    record_usage(build_usage_event(
+                                        endpoint=endpoint_path,
+                                        headers=request.headers,
+                                        model=request_data.model,
+                                        stream=True,
+                                        status_code=500,
+                                        duration_ms=duration_ms,
+                                        telemetry=telemetry_data,
+                                        account_id=account.id,
+                                        error=f"[{error_type}] {error_msg}",
+                                        stop_reason_override="error",
+                                    ))
                                 elif client_disconnected:
-                                    logger.info(f"HTTP 200 - POST /v1/chat/completions (streaming) - client disconnected")
+                                    logger.info(f"HTTP 200 - POST {endpoint_path} (streaming) - client disconnected")
+                                    record_usage(build_usage_event(
+                                        endpoint=endpoint_path,
+                                        headers=request.headers,
+                                        model=request_data.model,
+                                        stream=True,
+                                        status_code=200,
+                                        duration_ms=duration_ms,
+                                        telemetry=telemetry_data,
+                                        account_id=account.id,
+                                        stop_reason_override="client_disconnected",
+                                    ))
                                 else:
-                                    logger.info(f"HTTP 200 - POST /v1/chat/completions (streaming) - completed")
+                                    logger.info(f"HTTP 200 - POST {endpoint_path} (streaming) - completed")
+                                    record_usage(build_usage_event(
+                                        endpoint=endpoint_path,
+                                        headers=request.headers,
+                                        model=request_data.model,
+                                        stream=True,
+                                        status_code=200,
+                                        duration_ms=duration_ms,
+                                        telemetry=telemetry_data,
+                                        account_id=account.id,
+                                    ))
                                 if debug_logger:
                                     if streaming_error:
                                         debug_logger.flush_on_error(500, str(streaming_error))
@@ -422,6 +463,7 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                     
                     else:
                         # Non-streaming mode
+                        telemetry_data = {}
                         openai_response = await collect_stream_response(
                             http_client.client,
                             response,
@@ -429,11 +471,22 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                             model_cache,
                             auth_manager,
                             request_messages=messages_for_tokenizer,
-                            request_tools=tools_for_tokenizer
+                            request_tools=tools_for_tokenizer,
+                            telemetry_out=telemetry_data,
                         )
                         
                         await http_client.close()
-                        logger.info(f"HTTP 200 - POST /v1/chat/completions (non-streaming) - completed")
+                        logger.info(f"HTTP 200 - POST {endpoint_path} (non-streaming) - completed")
+                        record_usage(build_usage_event(
+                            endpoint=endpoint_path,
+                            headers=request.headers,
+                            model=request_data.model,
+                            stream=False,
+                            status_code=200,
+                            duration_ms=(time.monotonic() - request_start) * 1000,
+                            telemetry=telemetry_data,
+                            account_id=account.id,
+                        ))
                         
                         if debug_logger:
                             debug_logger.discard_buffers()
@@ -474,7 +527,18 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                             response.status_code, error_reason
                         )
                         
-                        logger.warning(f"HTTP {response.status_code} - POST /v1/chat/completions - {last_error_message[:100]}")
+                        logger.warning(f"HTTP {response.status_code} - POST {endpoint_path} - {last_error_message[:100]}")
+                        record_usage(build_usage_event(
+                            endpoint=endpoint_path,
+                            headers=request.headers,
+                            model=request_data.model,
+                            stream=bool(request_data.stream),
+                            status_code=response.status_code,
+                            duration_ms=(time.monotonic() - request_start) * 1000,
+                            account_id=account.id,
+                            error=last_error_message,
+                            stop_reason_override="error",
+                        ))
                         
                         if debug_logger:
                             debug_logger.flush_on_error(response.status_code, last_error_message)
@@ -640,8 +704,19 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
             
             # Log access log for error (before flush, so it gets into app_logs)
             logger.warning(
-                f"HTTP {response.status_code} - POST /v1/chat/completions - {error_message[:100]}"
+                f"HTTP {response.status_code} - POST {endpoint_path} - {error_message[:100]}"
             )
+            record_usage(build_usage_event(
+                endpoint=endpoint_path,
+                headers=request.headers,
+                model=request_data.model,
+                stream=bool(request_data.stream),
+                status_code=response.status_code,
+                duration_ms=(time.monotonic() - request_start) * 1000,
+                account_id=getattr(account, "id", None),
+                error=error_message,
+                stop_reason_override="error",
+            ))
             
             # Flush debug logs on error ("errors" mode)
             if debug_logger:
@@ -666,6 +741,7 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
         
         if request_data.stream:
             # Streaming mode with first token retry
+            telemetry_data = {}
             async def stream_wrapper():
                 streaming_error = None
                 client_disconnected = False
@@ -685,7 +761,9 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                         auth_manager=auth_manager,
                         initial_response=response,
                         request_messages=messages_for_tokenizer,
-                        request_tools=tools_for_tokenizer
+                        request_tools=tools_for_tokenizer,
+                        telemetry_out=telemetry_data,
+                        request_start=request_start,
                     ):
                         yield chunk
                 except GeneratorExit:
@@ -703,15 +781,49 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                     raise
                 finally:
                     await http_client.close()
+                    duration_ms = (time.monotonic() - request_start) * 1000
                     # Log access log for streaming (success or error)
                     if streaming_error:
                         error_type = type(streaming_error).__name__
                         error_msg = str(streaming_error) if str(streaming_error) else "(empty message)"
-                        logger.error(f"HTTP 500 - POST /v1/chat/completions (streaming) - [{error_type}] {error_msg[:100]}")
+                        logger.error(f"HTTP 500 - POST {endpoint_path} (streaming) - [{error_type}] {error_msg[:100]}")
+                        record_usage(build_usage_event(
+                            endpoint=endpoint_path,
+                            headers=request.headers,
+                            model=request_data.model,
+                            stream=True,
+                            status_code=500,
+                            duration_ms=duration_ms,
+                            telemetry=telemetry_data,
+                            account_id=getattr(account, "id", None),
+                            error=f"[{error_type}] {error_msg}",
+                            stop_reason_override="error",
+                        ))
                     elif client_disconnected:
-                        logger.info(f"HTTP 200 - POST /v1/chat/completions (streaming) - client disconnected")
+                        logger.info(f"HTTP 200 - POST {endpoint_path} (streaming) - client disconnected")
+                        record_usage(build_usage_event(
+                            endpoint=endpoint_path,
+                            headers=request.headers,
+                            model=request_data.model,
+                            stream=True,
+                            status_code=200,
+                            duration_ms=duration_ms,
+                            telemetry=telemetry_data,
+                            account_id=getattr(account, "id", None),
+                            stop_reason_override="client_disconnected",
+                        ))
                     else:
-                        logger.info(f"HTTP 200 - POST /v1/chat/completions (streaming) - completed")
+                        logger.info(f"HTTP 200 - POST {endpoint_path} (streaming) - completed")
+                        record_usage(build_usage_event(
+                            endpoint=endpoint_path,
+                            headers=request.headers,
+                            model=request_data.model,
+                            stream=True,
+                            status_code=200,
+                            duration_ms=duration_ms,
+                            telemetry=telemetry_data,
+                            account_id=getattr(account, "id", None),
+                        ))
                     # Write debug logs AFTER streaming completes
                     if debug_logger:
                         if streaming_error:
@@ -724,6 +836,7 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
         else:
             
             # Non-streaming mode - collect entire response
+            telemetry_data = {}
             openai_response = await collect_stream_response(
                 http_client.client,
                 response,
@@ -731,13 +844,24 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                 model_cache,
                 auth_manager,
                 request_messages=messages_for_tokenizer,
-                request_tools=tools_for_tokenizer
+                request_tools=tools_for_tokenizer,
+                telemetry_out=telemetry_data,
             )
             
             await http_client.close()
             
             # Log access log for non-streaming success
-            logger.info(f"HTTP 200 - POST /v1/chat/completions (non-streaming) - completed")
+            logger.info(f"HTTP 200 - POST {endpoint_path} (non-streaming) - completed")
+            record_usage(build_usage_event(
+                endpoint=endpoint_path,
+                headers=request.headers,
+                model=request_data.model,
+                stream=False,
+                status_code=200,
+                duration_ms=(time.monotonic() - request_start) * 1000,
+                telemetry=telemetry_data,
+                account_id=getattr(account, "id", None),
+            ))
             
             # Write debug logs after non-streaming request completes
             if debug_logger:

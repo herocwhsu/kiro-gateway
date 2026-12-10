@@ -26,6 +26,7 @@ Reference: https://docs.anthropic.com/en/api/messages
 """
 
 import json
+import time
 from typing import Optional
 
 import httpx
@@ -51,6 +52,7 @@ from kiro.streaming_anthropic import (
     stream_with_first_token_retry_anthropic,
 )
 from kiro.http_client import KiroHttpClient
+from kiro.telemetry import build_usage_event, record_usage
 from kiro.utils import generate_conversation_id
 from kiro.tokenizer import estimate_request_tokens
 from kiro.config import WEB_SEARCH_ENABLED
@@ -145,6 +147,7 @@ async def messages(
     Raises:
         HTTPException: On validation or API errors
     """
+    request_start = time.monotonic()
     logger.info(f"Request to /v1/messages (model={request_data.model}, stream={request_data.stream})")
     
     if anthropic_version:
@@ -439,6 +442,7 @@ async def messages(
                     
                     if request_data.stream:
                         # Streaming mode
+                        telemetry_data = {}
                         async def stream_wrapper():
                             streaming_error = None
                             client_disconnected = False
@@ -457,6 +461,8 @@ async def messages(
                                     request_messages=messages_for_tokenizer,
                                     request_tools=tools_for_tokenizer,
                                     request_system=system_for_tokenizer,
+                                    telemetry_out=telemetry_data,
+                                    request_start=request_start,
                                 ):
                                     yield chunk
                             except GeneratorExit:
@@ -471,14 +477,48 @@ async def messages(
                                     pass
                             finally:
                                 await http_client.close()
+                                duration_ms = (time.monotonic() - request_start) * 1000
                                 if streaming_error:
                                     error_type = type(streaming_error).__name__
                                     error_msg = str(streaming_error) if str(streaming_error) else "(empty message)"
                                     logger.error(f"HTTP 500 - POST /v1/messages (streaming) - [{error_type}] {error_msg[:100]}")
+                                    record_usage(build_usage_event(
+                                        endpoint="/v1/messages",
+                                        headers=request.headers,
+                                        model=request_data.model,
+                                        stream=True,
+                                        status_code=500,
+                                        duration_ms=duration_ms,
+                                        telemetry=telemetry_data,
+                                        account_id=account.id,
+                                        error=f"[{error_type}] {error_msg}",
+                                        stop_reason_override="error",
+                                    ))
                                 elif client_disconnected:
                                     logger.info(f"HTTP 200 - POST /v1/messages (streaming) - client disconnected")
+                                    record_usage(build_usage_event(
+                                        endpoint="/v1/messages",
+                                        headers=request.headers,
+                                        model=request_data.model,
+                                        stream=True,
+                                        status_code=200,
+                                        duration_ms=duration_ms,
+                                        telemetry=telemetry_data,
+                                        account_id=account.id,
+                                        stop_reason_override="client_disconnected",
+                                    ))
                                 else:
                                     logger.info(f"HTTP 200 - POST /v1/messages (streaming) - completed")
+                                    record_usage(build_usage_event(
+                                        endpoint="/v1/messages",
+                                        headers=request.headers,
+                                        model=request_data.model,
+                                        stream=True,
+                                        status_code=200,
+                                        duration_ms=duration_ms,
+                                        telemetry=telemetry_data,
+                                        account_id=account.id,
+                                    ))
                                 
                                 if debug_logger:
                                     if streaming_error:
@@ -497,6 +537,7 @@ async def messages(
                     
                     else:
                         # Non-streaming mode
+                        telemetry_data = {}
                         anthropic_response = await collect_anthropic_response(
                             response,
                             request_data.model,
@@ -505,10 +546,21 @@ async def messages(
                             request_messages=messages_for_tokenizer,
                             request_tools=tools_for_tokenizer,
                             request_system=system_for_tokenizer,
+                            telemetry_out=telemetry_data,
                         )
                         
                         await http_client.close()
                         logger.info(f"HTTP 200 - POST /v1/messages (non-streaming) - completed")
+                        record_usage(build_usage_event(
+                            endpoint="/v1/messages",
+                            headers=request.headers,
+                            model=request_data.model,
+                            stream=False,
+                            status_code=200,
+                            duration_ms=(time.monotonic() - request_start) * 1000,
+                            telemetry=telemetry_data,
+                            account_id=account.id,
+                        ))
                         
                         if debug_logger:
                             debug_logger.discard_buffers()
@@ -550,6 +602,17 @@ async def messages(
                         )
                         
                         logger.warning(f"HTTP {response.status_code} - POST /v1/messages - {last_error_message[:100]}")
+                        record_usage(build_usage_event(
+                            endpoint="/v1/messages",
+                            headers=request.headers,
+                            model=request_data.model,
+                            stream=bool(request_data.stream),
+                            status_code=response.status_code,
+                            duration_ms=(time.monotonic() - request_start) * 1000,
+                            account_id=account.id,
+                            error=last_error_message,
+                            stop_reason_override="error",
+                        ))
                         
                         if debug_logger:
                             debug_logger.flush_on_error(response.status_code, last_error_message)
@@ -776,6 +839,17 @@ async def messages(
             logger.warning(
                 f"HTTP {response.status_code} - POST /v1/messages - {error_message[:100]}"
             )
+            record_usage(build_usage_event(
+                endpoint="/v1/messages",
+                headers=request.headers,
+                model=request_data.model,
+                stream=bool(request_data.stream),
+                status_code=response.status_code,
+                duration_ms=(time.monotonic() - request_start) * 1000,
+                account_id=getattr(account, "id", None),
+                error=error_message,
+                stop_reason_override="error",
+            ))
             
             # Flush debug logs on error
             if debug_logger:
@@ -795,6 +869,7 @@ async def messages(
         
         if request_data.stream:
             # Streaming mode with first token retry
+            telemetry_data = {}
             async def stream_wrapper():
                 streaming_error = None
                 client_disconnected = False
@@ -815,6 +890,8 @@ async def messages(
                         request_messages=messages_for_tokenizer,
                         request_tools=tools_for_tokenizer,
                         request_system=system_for_tokenizer,
+                        telemetry_out=telemetry_data,
+                        request_start=request_start,
                     ):
                         yield chunk
                 except GeneratorExit:
@@ -830,14 +907,48 @@ async def messages(
                         pass
                 finally:
                     await http_client.close()
+                    duration_ms = (time.monotonic() - request_start) * 1000
                     if streaming_error:
                         error_type = type(streaming_error).__name__
                         error_msg = str(streaming_error) if str(streaming_error) else "(empty message)"
                         logger.error(f"HTTP 500 - POST /v1/messages (streaming) - [{error_type}] {error_msg[:100]}")
+                        record_usage(build_usage_event(
+                            endpoint="/v1/messages",
+                            headers=request.headers,
+                            model=request_data.model,
+                            stream=True,
+                            status_code=500,
+                            duration_ms=duration_ms,
+                            telemetry=telemetry_data,
+                            account_id=getattr(account, "id", None),
+                            error=f"[{error_type}] {error_msg}",
+                            stop_reason_override="error",
+                        ))
                     elif client_disconnected:
                         logger.info(f"HTTP 200 - POST /v1/messages (streaming) - client disconnected")
+                        record_usage(build_usage_event(
+                            endpoint="/v1/messages",
+                            headers=request.headers,
+                            model=request_data.model,
+                            stream=True,
+                            status_code=200,
+                            duration_ms=duration_ms,
+                            telemetry=telemetry_data,
+                            account_id=getattr(account, "id", None),
+                            stop_reason_override="client_disconnected",
+                        ))
                     else:
                         logger.info(f"HTTP 200 - POST /v1/messages (streaming) - completed")
+                        record_usage(build_usage_event(
+                            endpoint="/v1/messages",
+                            headers=request.headers,
+                            model=request_data.model,
+                            stream=True,
+                            status_code=200,
+                            duration_ms=duration_ms,
+                            telemetry=telemetry_data,
+                            account_id=getattr(account, "id", None),
+                        ))
                     
                     if debug_logger:
                         if streaming_error:
@@ -856,6 +967,7 @@ async def messages(
         
         else:
             # Non-streaming mode - collect entire response
+            telemetry_data = {}
             anthropic_response = await collect_anthropic_response(
                 response,
                 request_data.model,
@@ -864,11 +976,22 @@ async def messages(
                 request_messages=messages_for_tokenizer,
                 request_tools=tools_for_tokenizer,
                 request_system=system_for_tokenizer,
+                telemetry_out=telemetry_data,
             )
             
             await http_client.close()
             
             logger.info(f"HTTP 200 - POST /v1/messages (non-streaming) - completed")
+            record_usage(build_usage_event(
+                endpoint="/v1/messages",
+                headers=request.headers,
+                model=request_data.model,
+                stream=False,
+                status_code=200,
+                duration_ms=(time.monotonic() - request_start) * 1000,
+                telemetry=telemetry_data,
+                account_id=getattr(account, "id", None),
+            ))
             
             if debug_logger:
                 debug_logger.discard_buffers()

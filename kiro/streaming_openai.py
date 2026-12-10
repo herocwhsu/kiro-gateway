@@ -78,7 +78,9 @@ async def stream_kiro_to_openai_internal(
     first_token_timeout: float = FIRST_TOKEN_TIMEOUT,
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
-    conversation_id: Optional[str] = None
+    conversation_id: Optional[str] = None,
+    telemetry_out: Optional[dict] = None,
+    request_start: Optional[float] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Internal generator for converting Kiro stream to OpenAI format.
@@ -120,6 +122,8 @@ async def stream_kiro_to_openai_internal(
     
     metering_data = None
     context_usage_percentage = None
+    stream_start = request_start if request_start is not None else time.monotonic()
+    first_token_time: Optional[float] = None
     full_content = ""
     full_thinking_content = ""  # Accumulated thinking content for non-streaming
     
@@ -130,6 +134,8 @@ async def stream_kiro_to_openai_internal(
         # Use streaming_core.parse_kiro_stream for unified event parsing
         # This handles AWS SSE parsing, first token timeout, and thinking parser
         async for event in parse_kiro_stream(response, first_token_timeout):
+            if first_token_time is None and event.type in ("content", "thinking", "tool_use"):
+                first_token_time = time.monotonic()
             if event.type == "content" and event.content:
                 # Accumulate content for bracket tool call detection
                 full_content += event.content
@@ -262,7 +268,7 @@ async def stream_kiro_to_openai_internal(
                 # Collect tool calls from stream (normal tools, not web_search)
                 tool_calls_from_stream.append(event.tool_use)
             
-            elif event.type == "usage" and event.usage:
+            elif event.type == "usage" and event.usage is not None:
                 metering_data = event.usage
             
             elif event.type == "context_usage" and event.context_usage_percentage is not None:
@@ -402,8 +408,27 @@ async def stream_kiro_to_openai_internal(
             }
         }
         
-        if metering_data:
+        if metering_data is not None:
             final_chunk["usage"]["credits_used"] = metering_data
+
+        if telemetry_out is not None:
+            credits_val = (
+                float(metering_data)
+                if isinstance(metering_data, (int, float)) and not isinstance(metering_data, bool)
+                else None
+            )
+            telemetry_out.update({
+                "input_tokens": prompt_tokens,
+                "output_tokens": completion_tokens,
+                "total_tokens": total_tokens,
+                "input_token_source": "kiro_context_usage" if prompt_source == "subtraction" else "estimate",
+                "context_usage_percentage": context_usage_percentage,
+                "credits_used": credits_val,
+                "ttft_ms": round((first_token_time - stream_start) * 1000, 1) if first_token_time is not None else None,
+                "tool_calls_count": len(all_tool_calls),
+                "stop_reason": finish_reason,
+                "truncated": content_was_truncated,
+            })
         
         # Log final token values being sent to client
         logger.debug(
@@ -454,7 +479,8 @@ async def stream_kiro_to_openai(
     model_cache: "ModelInfoCache",
     auth_manager: "KiroAuthManager",
     request_messages: Optional[list] = None,
-    request_tools: Optional[list] = None
+    request_tools: Optional[list] = None,
+    telemetry_out: Optional[dict] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Generator for converting Kiro stream to OpenAI format.
@@ -477,7 +503,8 @@ async def stream_kiro_to_openai(
     async for chunk in stream_kiro_to_openai_internal(
         client, response, model, model_cache, auth_manager,
         request_messages=request_messages,
-        request_tools=request_tools
+        request_tools=request_tools,
+        telemetry_out=telemetry_out,
     ):
         yield chunk
 
@@ -492,7 +519,9 @@ async def stream_with_first_token_retry(
     max_retries: int = FIRST_TOKEN_MAX_RETRIES,
     first_token_timeout: float = FIRST_TOKEN_TIMEOUT,
     request_messages: Optional[list] = None,
-    request_tools: Optional[list] = None
+    request_tools: Optional[list] = None,
+    telemetry_out: Optional[dict] = None,
+    request_start: Optional[float] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Streaming with automatic retry on first token timeout.
@@ -557,7 +586,9 @@ async def stream_with_first_token_retry(
             auth_manager,
             first_token_timeout=first_token_timeout,
             request_messages=request_messages,
-            request_tools=request_tools
+            request_tools=request_tools,
+            telemetry_out=telemetry_out,
+            request_start=request_start,
         ):
             yield chunk
     
@@ -580,7 +611,8 @@ async def collect_stream_response(
     model_cache: "ModelInfoCache",
     auth_manager: "KiroAuthManager",
     request_messages: Optional[list] = None,
-    request_tools: Optional[list] = None
+    request_tools: Optional[list] = None,
+    telemetry_out: Optional[dict] = None,
 ) -> dict:
     """
     Collect full response from streaming stream.
@@ -614,7 +646,8 @@ async def collect_stream_response(
         model_cache,
         auth_manager,
         request_messages=request_messages,
-        request_tools=request_tools
+        request_tools=request_tools,
+        telemetry_out=telemetry_out,
     ):
         if not chunk_str.startswith("data:"):
             continue

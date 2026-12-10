@@ -409,6 +409,7 @@ async def chat_stream_to_responses(
     # same reason; this just stops the two from disagreeing.
     assistant_tool_calls: Dict[int, Dict[str, Any]] = {}
     output_text = ""
+    final_usage: Optional[Dict[str, Any]] = None
     try:
         async for raw_chunk in chat_stream:
             chunk = raw_chunk.decode() if isinstance(raw_chunk, bytes) else raw_chunk
@@ -419,6 +420,8 @@ async def chat_stream_to_responses(
                 if data == "[DONE]":
                     continue
                 chat_event = json.loads(data)
+                if isinstance(chat_event.get("usage"), dict):
+                    final_usage = chat_event["usage"]
                 choices = chat_event.get("choices", [])
                 delta = choices[0].get("delta", {}) if choices else {}
                 for tool_delta in delta.get("tool_calls", []):
@@ -561,6 +564,12 @@ async def chat_stream_to_responses(
         )
     response["status"] = "completed"
     response["output_text"] = output_text
+    if final_usage is not None:
+        response["usage"] = {
+            "input_tokens": _field(final_usage, "prompt_tokens", 0),
+            "output_tokens": _field(final_usage, "completion_tokens", 0),
+            "total_tokens": _field(final_usage, "total_tokens", 0),
+        }
     # Sort by index so the replayed order matches what upstream sent, not the
     # order deltas happened to arrive in.
     ordered_tool_calls = [assistant_tool_calls[i] for i in sorted(assistant_tool_calls)]
