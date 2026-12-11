@@ -21,13 +21,36 @@ class ResponseSnapshot:
     messages: List[ChatMessage]
     output: List[Dict[str, Any]]
     created_at: float
+    size_bytes: int = 0
+
+
+def _estimate_snapshot_bytes(messages: List[ChatMessage], output: List[Dict[str, Any]]) -> int:
+    try:
+        serialized = json.dumps(
+            {
+                "messages": [m.model_dump() if hasattr(m, "model_dump") else m for m in messages],
+                "output": output,
+            },
+            ensure_ascii=False,
+            default=str,
+        )
+        return len(serialized.encode("utf-8"))
+    except Exception:
+        return 0
 
 
 class ResponseStateStore:
-    def __init__(self, max_entries: int = 100, ttl_seconds: int = 7200) -> None:
+    def __init__(
+        self,
+        max_entries: int = 500,
+        ttl_seconds: int = 259200,
+        max_total_bytes: Optional[int] = None,
+    ) -> None:
         self._snapshots: OrderedDict[str, ResponseSnapshot] = OrderedDict()
         self._max_entries = max_entries
         self._ttl_seconds = ttl_seconds
+        self._max_total_bytes = max_total_bytes
+        self._total_bytes = 0
 
     def _purge_expired(self) -> None:
         cutoff = time.time() - self._ttl_seconds
@@ -37,7 +60,9 @@ class ResponseStateStore:
             if snapshot.created_at < cutoff
         ]
         for response_id in expired_ids:
-            del self._snapshots[response_id]
+            removed = self._snapshots.pop(response_id, None)
+            if removed is not None:
+                self._total_bytes = max(0, self._total_bytes - removed.size_bytes)
 
     def put(
         self,
@@ -47,17 +72,29 @@ class ResponseStateStore:
         output: Optional[List[Dict[str, Any]]] = None,
     ) -> ResponseSnapshot:
         self._purge_expired()
+        copied_messages = copy.deepcopy(messages)
+        copied_output = copy.deepcopy(output or [])
+        size_bytes = _estimate_snapshot_bytes(copied_messages, copied_output)
         snapshot = ResponseSnapshot(
             response_id=response_id,
             model=model,
-            messages=copy.deepcopy(messages),
-            output=copy.deepcopy(output or []),
+            messages=copied_messages,
+            output=copied_output,
             created_at=time.time(),
+            size_bytes=size_bytes,
         )
-        self._snapshots.pop(response_id, None)
+        prev = self._snapshots.pop(response_id, None)
+        if prev is not None:
+            self._total_bytes = max(0, self._total_bytes - prev.size_bytes)
         self._snapshots[response_id] = snapshot
-        while len(self._snapshots) > self._max_entries:
-            self._snapshots.popitem(last=False)
+        self._total_bytes += size_bytes
+        while len(self._snapshots) > self._max_entries or (
+            self._max_total_bytes is not None
+            and self._total_bytes > self._max_total_bytes
+            and len(self._snapshots) > 1
+        ):
+            _, evicted = self._snapshots.popitem(last=False)
+            self._total_bytes = max(0, self._total_bytes - evicted.size_bytes)
         return copy.deepcopy(snapshot)
 
     def get(self, response_id: str) -> Optional[ResponseSnapshot]:

@@ -288,8 +288,13 @@ FALLBACK_MODELS: List[Dict[str, str]] = [
 # Model cache TTL in seconds (1 hour)
 MODEL_CACHE_TTL: int = 3600
 
-# Default maximum number of input tokens
-DEFAULT_MAX_INPUT_TOKENS: int = 200000
+# Default maximum number of input tokens (1M for Claude 5.5 models on runtime.kiro.dev)
+DEFAULT_MAX_INPUT_TOKENS: int = int(os.getenv("DEFAULT_MAX_INPUT_TOKENS", "1000000"))
+
+# OpenAI Responses API stateful snapshot cache (/v1/responses previous_response_id)
+RESPONSES_STORE_MAX_ENTRIES: int = int(os.getenv("RESPONSES_STORE_MAX_ENTRIES", "500"))
+RESPONSES_STORE_TTL_SECONDS: int = int(os.getenv("RESPONSES_STORE_TTL_SECONDS", "259200"))
+RESPONSES_STORE_MAX_BYTES: int = int(os.getenv("RESPONSES_STORE_MAX_BYTES", str(256 * 1024 * 1024)))
 
 # ==================================================================================================
 # Tool Description Handling (Kiro API Limitations)

@@ -78,6 +78,9 @@ from kiro.config import (
     ACCOUNT_SYSTEM,
     ACCOUNTS_CONFIG_FILE,
     ACCOUNTS_STATE_FILE,
+    RESPONSES_STORE_MAX_ENTRIES,
+    RESPONSES_STORE_TTL_SECONDS,
+    RESPONSES_STORE_MAX_BYTES,
     _warn_timeout_configuration,
 )
 from kiro.auth import KiroAuthManager
@@ -334,7 +337,11 @@ async def lifespan(app: FastAPI):
     concurrent requests efficiently (fixes issue #24).
     """
     logger.info("Starting application... Creating state managers.")
-    app.state.responses_store = ResponseStateStore(max_entries=100, ttl_seconds=7200)
+    app.state.responses_store = ResponseStateStore(
+        max_entries=RESPONSES_STORE_MAX_ENTRIES,
+        ttl_seconds=RESPONSES_STORE_TTL_SECONDS,
+        max_total_bytes=RESPONSES_STORE_MAX_BYTES,
+    )
     
     # Create shared HTTP client with connection pooling
     # This reduces memory usage and enables connection reuse across requests

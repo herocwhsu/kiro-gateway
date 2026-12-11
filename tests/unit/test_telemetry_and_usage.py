@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from kiro.parsers import AwsEventStreamParser
-from kiro.responses_adapter import chat_stream_to_responses
+from kiro.responses_adapter import ResponseStateStore, chat_stream_to_responses
+from kiro.models_openai import ChatMessage
 from kiro.streaming_anthropic import collect_anthropic_response, stream_kiro_to_anthropic
 from kiro.streaming_core import KiroEvent, StreamResult
 from kiro.streaming_openai import stream_kiro_to_openai_internal
@@ -410,3 +411,36 @@ class TestGatewayTelemetryModule:
             assert call_args.args[0] == "http://localhost:3000/api/public/ingestion"
             assert call_args.kwargs["headers"]["Authorization"].startswith("Basic ")
             assert len(call_args.kwargs["json"]["batch"]) == 2
+
+
+class TestOneMillionContextAndStoreCap:
+    def test_config_defaults_for_1m_context_and_responses_store(self):
+        from kiro.config import (
+            DEFAULT_MAX_INPUT_TOKENS,
+            RESPONSES_STORE_MAX_BYTES,
+            RESPONSES_STORE_MAX_ENTRIES,
+            RESPONSES_STORE_TTL_SECONDS,
+        )
+
+        assert DEFAULT_MAX_INPUT_TOKENS == 1_000_000
+        assert RESPONSES_STORE_MAX_ENTRIES == 500
+        assert RESPONSES_STORE_TTL_SECONDS == 259200
+        assert RESPONSES_STORE_MAX_BYTES == 256 * 1024 * 1024
+
+    def test_responses_store_enforces_max_total_bytes_while_keeping_latest(self):
+        store = ResponseStateStore(max_entries=500, ttl_seconds=259200, max_total_bytes=600)
+        msg_big = [ChatMessage(role="user", content="x" * 250)]
+
+        store.put("resp_1", "claude-sonnet-5.5", msg_big)
+        store.put("resp_2", "claude-sonnet-5.5", msg_big)
+        store.put("resp_3", "claude-sonnet-5.5", msg_big)
+
+        # resp_1 evicted by byte cap; latest entries retained
+        assert store.get("resp_1") is None
+        assert store.get("resp_3") is not None
+
+        # Even a single snapshot larger than max_total_bytes is retained (never self-evicts)
+        huge = [ChatMessage(role="user", content="y" * 2000)]
+        store.put("resp_huge", "claude-sonnet-5.5", huge)
+        assert store.get("resp_huge") is not None
+        assert store.get("resp_3") is None
