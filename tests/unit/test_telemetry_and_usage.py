@@ -755,3 +755,32 @@ class TestLangfuseCostEstimation:
         assert "totalCost" not in err_batch[1]["body"]["usage"]
         assert "cost_usd" not in err_batch[1]["body"]["metadata"]
 
+    def test_pricing_supports_external_catalog_file_and_gemini_models(self, tmp_path):
+        from kiro.pricing import estimate_cost_usd
+
+        # Built-in defaults match pi-workflow/catalog.json Gemini rates
+        assert estimate_cost_usd("gemini-4-hydrogen", 1_000_000, 100_000, 200_000) == pytest.approx(2.265)
+        assert estimate_cost_usd("gemini-4-neon-h", 100_000, 10_000, 50_000) == pytest.approx(0.305)
+
+        # External catalog override takes precedence
+        custom_cat = tmp_path / "catalog.json"
+        custom_cat.write_text(
+            json.dumps(
+                {
+                    "pricing": [
+                        {
+                            "match": "custom-model",
+                            "matchType": "substring",
+                            "input": 10.0,
+                            "output": 50.0,
+                            "cacheRead": 0.0,
+                            "cacheWrite": 0.0,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert estimate_cost_usd("custom-model-v1", 100_000, 10_000, catalog_file=str(custom_cat)) == pytest.approx(1.5)
+        assert estimate_cost_usd("claude-opus-5.5", 100_000, 10_000, catalog_file=str(custom_cat)) == 0.0
+
