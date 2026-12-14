@@ -43,7 +43,12 @@ from kiro.config import (
     FIRST_TOKEN_MAX_RETRIES,
     FAKE_REASONING_HANDLING,
 )
-from kiro.tokenizer import count_tokens, count_message_tokens, count_tools_tokens
+from kiro.tokenizer import (
+    count_tokens,
+    count_message_tokens,
+    count_tool_calls_tokens,
+    count_tools_tokens,
+)
 
 # Import from streaming_core - reuse shared parsing logic
 from kiro.streaming_core import (
@@ -307,8 +312,11 @@ async def stream_kiro_to_openai_internal(
         else:
             finish_reason = "stop"
         
-        # Count completion_tokens (output) using tiktoken
-        completion_tokens = count_tokens(full_content + full_thinking_content)
+        # Count completion_tokens (output) using tiktoken (bracket tool calls are already in full_content)
+        completion_tokens = (
+            count_tokens(full_content + full_thinking_content)
+            + count_tool_calls_tokens(tool_calls_from_stream)
+        )
         
         # Calculate total_tokens based on context_usage_percentage from Kiro API
         # context_usage shows TOTAL percentage of context usage (input + output)

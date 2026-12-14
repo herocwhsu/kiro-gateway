@@ -103,6 +103,64 @@ def _iso_from_dt(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def estimate_cost_usd(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read: int = 0,
+    cache_write: int = 0,
+) -> float:
+    """
+    Estimate request cost in USD from token counts using list pricing.
+
+    Rates (USD per 1M tokens) align with pi-workflow's ``sync-cli-sessions.py``
+    and ``models.kiro.template.json`` so gateway and client traces report
+    consistent costs in Langfuse. Unknown models return ``0.0``.
+
+    Args:
+        model: Model name with or without provider prefix (e.g. ``claude-opus-5.5``).
+        input_tokens: Number of prompt/input tokens.
+        output_tokens: Number of completion/output tokens.
+        cache_read: Number of cached input tokens read.
+        cache_write: Number of cached input tokens created.
+
+    Returns:
+        Estimated USD cost rounded to 8 decimal places, or ``0.0`` if unpriced.
+    """
+    in_tok = max(0, int(input_tokens or 0))
+    out_tok = max(0, int(output_tokens or 0))
+    cr_tok = max(0, int(cache_read or 0))
+    cw_tok = max(0, int(cache_write or 0))
+    if in_tok == 0 and out_tok == 0 and cr_tok == 0 and cw_tok == 0:
+        return 0.0
+
+    m = (model or "").lower()
+    if "opus-5.5" in m or "opus-5-5" in m:
+        rates = (4.0, 20.0, 0.2, 5.0)
+    elif "opus" in m:
+        rates = (5.0, 25.0, 0.5, 6.25)
+    elif "sonnet-5.5" in m or "sonnet-5-5" in m:
+        rates = (2.0, 10.0, 0.1, 2.5)
+    elif "sonnet-5" in m:
+        rates = (2.0, 10.0, 0.2, 2.5)
+    elif "sonnet" in m:
+        rates = (3.0, 15.0, 0.3, 3.75)
+    elif "haiku" in m:
+        rates = (0.8, 4.0, 0.08, 1.0)
+    elif "gpt-5" in m or "gpt-6" in m:
+        rates = (2.0, 10.0, 0.2, 0.0)
+    else:
+        return 0.0
+
+    cost = (
+        in_tok * rates[0]
+        + out_tok * rates[1]
+        + cr_tok * rates[2]
+        + cw_tok * rates[3]
+    ) / 1_000_000.0
+    return round(cost, 8)
+
+
 def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
     trace_id = str(uuid.uuid4())
     gen_id = str(uuid.uuid4())
@@ -134,6 +192,7 @@ def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
         tags.append("truncated")
 
     total_tokens = event.total_tokens or (event.input_tokens + event.output_tokens)
+    cost_usd = estimate_cost_usd(event.model, event.input_tokens, event.output_tokens)
     metadata: Dict[str, Any] = {
         "source": "kiro-gateway",
         "endpoint": event.endpoint,
@@ -152,10 +211,21 @@ def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
         "stop_reason": event.stop_reason,
         "truncated": event.truncated,
     }
+    if cost_usd > 0:
+        metadata["cost_usd"] = cost_usd
     if event.account_id:
         metadata["account_id"] = event.account_id
     if event.error:
         metadata["error"] = event.error
+
+    usage_body: Dict[str, Any] = {
+        "input": event.input_tokens,
+        "output": event.output_tokens,
+        "total": total_tokens,
+        "unit": "TOKENS",
+    }
+    if cost_usd > 0:
+        usage_body["totalCost"] = cost_usd
 
     gen_body: Dict[str, Any] = {
         "id": gen_id,
@@ -165,12 +235,7 @@ def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
         "startTime": start_ts,
         "endTime": end_ts,
         "level": level,
-        "usage": {
-            "input": event.input_tokens,
-            "output": event.output_tokens,
-            "total": total_tokens,
-            "unit": "TOKENS",
-        },
+        "usage": usage_body,
         "metadata": metadata,
     }
     if completion_start_ts is not None:

@@ -210,6 +210,58 @@ def count_message_tokens(messages: List[Dict[str, Any]], apply_claude_correction
     return total_tokens
 
 
+def count_tool_calls_tokens(
+    tool_calls: Optional[List[Dict[str, Any]]],
+    apply_claude_correction: bool = True,
+) -> int:
+    """
+    Counts approximate output tokens for emitted tool calls.
+
+    Supports both OpenAI tool call dicts (``{"function": {"name", "arguments"}}``)
+    and Anthropic ``tool_use`` block dicts (``{"name", "input"}``).
+
+    Args:
+        tool_calls: List of tool call dicts emitted by the model.
+        apply_claude_correction: Apply Claude tokenization correction factor.
+
+    Returns:
+        Approximate number of tokens across all valid tool call entries.
+    """
+    if not tool_calls:
+        return 0
+
+    total_tokens = 0
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        func = tc.get("function")
+        if isinstance(func, dict):
+            name = func.get("name") or ""
+            raw_args = func.get("arguments")
+        else:
+            name = tc.get("name") or ""
+            raw_args = tc.get("input")
+
+        if isinstance(raw_args, str):
+            args_str = raw_args
+        elif raw_args is None:
+            args_str = ""
+        else:
+            args_str = json.dumps(raw_args, ensure_ascii=False, default=str)
+
+        total_tokens += 4
+        if name:
+            total_tokens += count_tokens(str(name), apply_claude_correction=False)
+        if args_str:
+            total_tokens += count_tokens(args_str, apply_claude_correction=False)
+
+    if total_tokens == 0:
+        return 0
+    if apply_claude_correction:
+        return int(total_tokens * CLAUDE_CORRECTION_FACTOR)
+    return total_tokens
+
+
 def count_tools_tokens(tools: Optional[List[Dict[str, Any]]], apply_claude_correction: bool = True) -> int:
     """
     Counts tokens in tool definitions.

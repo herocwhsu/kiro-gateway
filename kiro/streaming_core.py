@@ -102,6 +102,7 @@ class StreamResult:
     content: str = ""
     thinking_content: str = ""
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)
+    native_tool_calls: Optional[List[Dict[str, Any]]] = None
     usage: Optional[Dict[str, Any]] = None
     context_usage_percentage: Optional[float] = None
 
@@ -305,7 +306,7 @@ async def collect_stream_to_result(
     Returns:
         StreamResult with full content, thinking, tool calls, and usage
     """
-    result = StreamResult()
+    result = StreamResult(native_tool_calls=[])
     full_content_for_bracket_tools = ""
     
     async for event in parse_kiro_stream(response, first_token_timeout, enable_thinking_parser):
@@ -317,6 +318,7 @@ async def collect_stream_to_result(
             full_content_for_bracket_tools += event.thinking_content
         elif event.type == "tool_use" and event.tool_use:
             result.tool_calls.append(event.tool_use)
+            result.native_tool_calls.append(event.tool_use)
         elif event.type == "usage" and event.usage:
             result.usage = event.usage
         elif event.type == "context_usage" and event.context_usage_percentage is not None:

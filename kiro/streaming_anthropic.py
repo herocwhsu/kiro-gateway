@@ -47,7 +47,7 @@ from kiro.streaming_core import (
     calculate_tokens_from_context_usage,
     stream_with_first_token_retry,
 )
-from kiro.tokenizer import count_tokens, estimate_request_tokens
+from kiro.tokenizer import count_tokens, count_tool_calls_tokens, estimate_request_tokens
 from kiro.parsers import parse_bracket_tool_calls, deduplicate_tool_calls
 from kiro.config import FIRST_TOKEN_TIMEOUT, FIRST_TOKEN_MAX_RETRIES, FAKE_REASONING_HANDLING
 
@@ -202,6 +202,7 @@ async def stream_kiro_to_anthropic(
     text_block_started = False
     text_block_index: Optional[int] = None
     tool_blocks: List[Dict[str, Any]] = []
+    native_tool_blocks: List[Dict[str, Any]] = []
     tool_input_buffers: Dict[int, str] = {}  # index -> accumulated JSON
     
     # Generate signature for thinking block (used if thinking is present)
@@ -529,11 +530,13 @@ async def stream_kiro_to_anthropic(
                     "index": current_block_index
                 })
                 
-                tool_blocks.append({
+                tool_block = {
                     "id": tool_id,
                     "name": tool_name,
                     "input": tool_input
-                })
+                }
+                tool_blocks.append(tool_block)
+                native_tool_blocks.append(tool_block)
                 current_block_index += 1
             
             elif event.type == "context_usage" and event.context_usage_percentage is not None:
@@ -642,8 +645,11 @@ async def stream_kiro_to_anthropic(
                 f"{'Model will be notified automatically about truncation.' if TRUNCATION_RECOVERY else 'Set TRUNCATION_RECOVERY=true in .env to auto-notify model about truncation.'}"
             )
         
-        # Calculate output tokens
-        output_tokens = count_tokens(full_content + full_thinking_content)
+        # Calculate output tokens (bracket tool calls are already inside full_content)
+        output_tokens = (
+            count_tokens(full_content + full_thinking_content)
+            + count_tool_calls_tokens(native_tool_blocks)
+        )
         
         # Calculate total tokens from context usage if available
         input_token_source = "estimate"
@@ -844,8 +850,14 @@ async def collect_anthropic_response(
             "input": tool_input
         })
     
-    # Calculate output tokens
-    output_tokens = count_tokens(result.content + result.thinking_content)
+    # Calculate output tokens (bracket tool calls are already inside result.content)
+    tool_calls_for_counting = (
+        result.native_tool_calls if result.native_tool_calls is not None else result.tool_calls
+    )
+    output_tokens = (
+        count_tokens(result.content + result.thinking_content)
+        + count_tool_calls_tokens(tool_calls_for_counting)
+    )
     
     # Calculate from context usage if available
     input_token_source = "estimate"

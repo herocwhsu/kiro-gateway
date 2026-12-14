@@ -444,3 +444,314 @@ class TestOneMillionContextAndStoreCap:
         store.put("resp_huge", "claude-sonnet-5.5", huge)
         assert store.get("resp_huge") is not None
         assert store.get("resp_3") is None
+
+
+class TestToolCallOutputTokens:
+    def test_count_tool_calls_tokens_handles_anthropic_openai_and_edge_cases(self):
+        from kiro.tokenizer import count_tool_calls_tokens
+
+        assert count_tool_calls_tokens(None) == 0
+        assert count_tool_calls_tokens([]) == 0
+        assert count_tool_calls_tokens(["not-a-dict", None]) == 0  # type: ignore[list-item]
+
+        anthropic_calls = [
+            {
+                "id": "toolu_1",
+                "name": "read_file",
+                "input": {"path": "/workspace/src/app.py", "start_line": 1, "end_line": 200},
+            }
+        ]
+        openai_calls = [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": json.dumps(
+                        {"path": "/workspace/src/app.py", "start_line": 1, "end_line": 200}
+                    ),
+                },
+            }
+        ]
+        ant_tokens = count_tool_calls_tokens(anthropic_calls)
+        oai_tokens = count_tool_calls_tokens(openai_calls)
+        assert ant_tokens > 10
+        assert oai_tokens == ant_tokens
+        assert count_tool_calls_tokens(anthropic_calls, apply_claude_correction=False) <= ant_tokens
+
+    @pytest.mark.asyncio
+    async def test_anthropic_streaming_tool_only_turn_counts_output_tokens(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        tool_call = {
+            "id": "toolu_abc",
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "arguments": json.dumps({"command": "git status --short && pytest -q"}),
+            },
+        }
+
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="tool_use", tool_use=tool_call)
+            yield KiroEvent(type="usage", usage=0.1487)
+            yield KiroEvent(type="context_usage", context_usage_percentage=5.0)
+
+        telemetry = {}
+        chunks = []
+        with patch("kiro.streaming_anthropic.parse_kiro_stream", mock_parse_kiro_stream):
+            with patch("kiro.streaming_anthropic.parse_bracket_tool_calls", return_value=[]):
+                async for chunk in stream_kiro_to_anthropic(
+                    mock_response,
+                    "claude-opus-5.5",
+                    mock_model_cache,
+                    mock_auth_manager,
+                    request_messages=[{"role": "user", "content": "check repo"}],
+                    telemetry_out=telemetry,
+                ):
+                    chunks.append(chunk)
+
+        events = _parse_sse_events(chunks)
+        msg_delta = next(e for e in events if e.get("type") == "message_delta")
+        out_tokens = msg_delta["usage"]["output_tokens"]
+        assert out_tokens > 0
+        assert msg_delta["usage"]["input_tokens"] == 10000 - out_tokens
+        assert telemetry["output_tokens"] == out_tokens
+        assert telemetry["input_tokens"] == 10000 - out_tokens
+        assert telemetry["tool_calls_count"] == 1
+        assert telemetry["stop_reason"] == "tool_use"
+
+    @pytest.mark.asyncio
+    async def test_anthropic_streaming_bracket_tool_call_not_double_counted(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        from kiro.tokenizer import count_tokens
+
+        raw_text = '[Called read_file with args: {"path": "README.md"}]'
+        bracket_call = {
+            "id": "toolu_bracket",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "README.md"}'},
+        }
+
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content=raw_text)
+            yield KiroEvent(type="context_usage", context_usage_percentage=1.0)
+
+        telemetry = {}
+        chunks = []
+        with patch("kiro.streaming_anthropic.parse_kiro_stream", mock_parse_kiro_stream):
+            with patch(
+                "kiro.streaming_anthropic.parse_bracket_tool_calls",
+                return_value=[bracket_call],
+            ):
+                async for chunk in stream_kiro_to_anthropic(
+                    mock_response,
+                    "claude-sonnet-5.5",
+                    mock_model_cache,
+                    mock_auth_manager,
+                    telemetry_out=telemetry,
+                ):
+                    chunks.append(chunk)
+
+        events = _parse_sse_events(chunks)
+        msg_delta = next(e for e in events if e.get("type") == "message_delta")
+        assert msg_delta["usage"]["output_tokens"] == count_tokens(raw_text)
+        assert telemetry["output_tokens"] == count_tokens(raw_text)
+
+    @pytest.mark.asyncio
+    async def test_anthropic_non_streaming_tool_only_and_bracket_counting(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        from kiro.tokenizer import count_tokens
+
+        tool_call = {
+            "id": "toolu_ns",
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "arguments": json.dumps({"path": "main.py", "content": "print('hello world')"}),
+            },
+        }
+
+        async def mock_parse_native(*args, **kwargs):
+            yield KiroEvent(type="tool_use", tool_use=tool_call)
+            yield KiroEvent(type="usage", usage=0.05)
+            yield KiroEvent(type="context_usage", context_usage_percentage=2.0)
+
+        telemetry = {}
+        with patch("kiro.streaming_core.parse_kiro_stream", mock_parse_native):
+            with patch("kiro.streaming_core.parse_bracket_tool_calls", return_value=[]):
+                resp = await collect_anthropic_response(
+                    mock_response,
+                    "claude-opus-5.5",
+                    mock_model_cache,
+                    mock_auth_manager,
+                    telemetry_out=telemetry,
+                )
+
+        out_tokens = resp["usage"]["output_tokens"]
+        assert out_tokens > 0
+        assert resp["usage"]["input_tokens"] == 4000 - out_tokens
+        assert telemetry["output_tokens"] == out_tokens
+        assert resp["stop_reason"] == "tool_use"
+
+        # Bracket tool call parsed from content must not be double-counted
+        raw_text = '[Called edit_file with args: {"path": "main.py"}]'
+
+        async def mock_parse_bracket(*args, **kwargs):
+            yield KiroEvent(type="content", content=raw_text)
+            yield KiroEvent(type="context_usage", context_usage_percentage=2.0)
+
+        with patch("kiro.streaming_core.parse_kiro_stream", mock_parse_bracket):
+            with patch(
+                "kiro.streaming_core.parse_bracket_tool_calls",
+                return_value=[tool_call],
+            ):
+                resp_bracket = await collect_anthropic_response(
+                    mock_response,
+                    "claude-opus-5.5",
+                    mock_model_cache,
+                    mock_auth_manager,
+                )
+
+        assert resp_bracket["usage"]["output_tokens"] == count_tokens(raw_text)
+
+    @pytest.mark.asyncio
+    async def test_openai_streaming_and_non_streaming_tool_only_turn_counts_completion_tokens(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        from kiro.streaming_openai import collect_stream_response
+
+        tool_call = {
+            "id": "call_oai_1",
+            "type": "function",
+            "function": {
+                "name": "search_code",
+                "arguments": json.dumps({"query": "calculate_tokens_from_context_usage"}),
+            },
+        }
+
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="tool_use", tool_use=tool_call)
+            yield KiroEvent(type="usage", usage=0.04)
+            yield KiroEvent(type="context_usage", context_usage_percentage=3.0)
+
+        # OpenAI streaming
+        telemetry_stream = {}
+        chunks = []
+        with patch("kiro.streaming_openai.parse_kiro_stream", mock_parse_kiro_stream):
+            with patch("kiro.streaming_openai.parse_bracket_tool_calls", return_value=[]):
+                async for chunk in stream_kiro_to_openai_internal(
+                    Mock(),
+                    mock_response,
+                    "claude-sonnet-5.5",
+                    mock_model_cache,
+                    mock_auth_manager,
+                    telemetry_out=telemetry_stream,
+                ):
+                    chunks.append(chunk)
+
+        events = _parse_sse_events(chunks)
+        final_usage = next(e["usage"] for e in events if "usage" in e)
+        assert final_usage["completion_tokens"] > 0
+        assert final_usage["prompt_tokens"] == 6000 - final_usage["completion_tokens"]
+        assert telemetry_stream["output_tokens"] == final_usage["completion_tokens"]
+        assert telemetry_stream["stop_reason"] == "tool_calls"
+
+        # OpenAI non-streaming
+        telemetry_ns = {}
+        with patch("kiro.streaming_openai.parse_kiro_stream", mock_parse_kiro_stream):
+            with patch("kiro.streaming_openai.parse_bracket_tool_calls", return_value=[]):
+                resp = await collect_stream_response(
+                    Mock(),
+                    mock_response,
+                    "claude-sonnet-5.5",
+                    mock_model_cache,
+                    mock_auth_manager,
+                    telemetry_out=telemetry_ns,
+                )
+
+        assert resp["usage"]["completion_tokens"] == final_usage["completion_tokens"]
+        assert resp["choices"][0]["finish_reason"] == "tool_calls"
+        assert telemetry_ns["output_tokens"] == final_usage["completion_tokens"]
+
+        # OpenAI bracket tool call parsed from content must not be double-counted
+        from kiro.tokenizer import count_tokens
+
+        raw_text = '[Called search_code with args: {"query": "foo"}]'
+
+        async def mock_parse_bracket(*args, **kwargs):
+            yield KiroEvent(type="content", content=raw_text)
+            yield KiroEvent(type="context_usage", context_usage_percentage=3.0)
+
+        with patch("kiro.streaming_openai.parse_kiro_stream", mock_parse_bracket):
+            with patch(
+                "kiro.streaming_openai.parse_bracket_tool_calls",
+                return_value=[tool_call],
+            ):
+                resp_bracket = await collect_stream_response(
+                    Mock(),
+                    mock_response,
+                    "claude-sonnet-5.5",
+                    mock_model_cache,
+                    mock_auth_manager,
+                )
+
+        assert resp_bracket["usage"]["completion_tokens"] == count_tokens(raw_text)
+
+
+class TestLangfuseCostEstimation:
+    def test_estimate_cost_usd_for_known_and_unknown_models(self):
+        from kiro.telemetry import estimate_cost_usd
+
+        # Opus 5.5: $4/M in, $20/M out
+        assert estimate_cost_usd("claude-opus-5.5", 100_000, 10_000) == pytest.approx(0.6)
+        assert estimate_cost_usd("kiro/claude-opus-5-5", 100_000, 10_000) == pytest.approx(0.6)
+        # Sonnet 5.5: $2/M in, $10/M out
+        assert estimate_cost_usd("claude-sonnet-5.5", 1_000_000, 100_000) == pytest.approx(3.0)
+        assert estimate_cost_usd("claude-sonnet-5-5", 1_000_000, 100_000) == pytest.approx(3.0)
+        # GPT-5 / GPT-6: $2/M in, $10/M out
+        assert estimate_cost_usd("gpt-5.6-terra", 500_000, 50_000) == pytest.approx(1.5)
+        # Haiku: $0.8/M in, $4/M out
+        assert estimate_cost_usd("claude-haiku-4-5", 1_000_000, 250_000) == pytest.approx(1.8)
+        # Unknown or zero/negative tokens -> 0.0
+        assert estimate_cost_usd("unknown-model", 10_000, 500) == 0.0
+        assert estimate_cost_usd("claude-sonnet-5.5", 0, 0) == 0.0
+        assert estimate_cost_usd("claude-sonnet-5.5", -10, -5) == 0.0
+
+    def test_build_langfuse_batch_includes_total_cost_for_priced_models(self):
+        from kiro.telemetry import UsageEvent, build_langfuse_batch
+
+        ev = UsageEvent(
+            endpoint="/v1/messages",
+            client="claude-cli",
+            model="claude-opus-5.5",
+            stream=True,
+            status_code=200,
+            input_tokens=50_000,
+            output_tokens=1_000,
+            total_tokens=51_000,
+            credits_used=0.5,
+            duration_ms=1000.0,
+        )
+        batch = build_langfuse_batch(ev)
+        trace_ev, gen_ev = batch[0], batch[1]
+        # 50k * 4/1M + 1k * 20/1M = 0.2 + 0.02 = 0.22
+        assert gen_ev["body"]["usage"]["totalCost"] == pytest.approx(0.22)
+        assert gen_ev["body"]["metadata"]["cost_usd"] == pytest.approx(0.22)
+        assert trace_ev["body"]["metadata"]["cost_usd"] == pytest.approx(0.22)
+
+        # Error / zero-token event omits totalCost
+        err_ev = UsageEvent(
+            endpoint="/v1/messages",
+            client="anthropic-sdk",
+            model="claude-haiku-4-5",
+            stream=False,
+            status_code=400,
+            error="Invalid model ID",
+        )
+        err_batch = build_langfuse_batch(err_ev)
+        assert "totalCost" not in err_batch[1]["body"]["usage"]
+        assert "cost_usd" not in err_batch[1]["body"]["metadata"]
+
