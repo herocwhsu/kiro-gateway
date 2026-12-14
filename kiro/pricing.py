@@ -58,7 +58,7 @@ def load_pricing_rules(catalog_file: Optional[str] = None) -> list[dict[str, Any
                 valid = [r for r in rules if isinstance(r, dict)]
                 _CACHE[str(path)] = (mtime_ns, valid)
                 return valid
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             pass
     return list(DEFAULT_PRICING_RULES)
 
@@ -101,13 +101,19 @@ def estimate_cost_usd(
         if match_type == "substring":
             matched = any(tok and tok in m for tok in pattern.lower().split("|"))
         elif match_type == "baseRegex":
-            matched = bool(re.match(pattern, base, re.IGNORECASE))
+            try:
+                matched = bool(re.match(pattern, base, re.IGNORECASE))
+            except re.error:
+                continue
         if matched:
-            cost = (
-                in_tok * float(rule.get("input", 0.0))
-                + out_tok * float(rule.get("output", 0.0))
-                + cr_tok * float(rule.get("cacheRead", 0.0))
-                + cw_tok * float(rule.get("cacheWrite", 0.0))
-            ) / 1_000_000.0
+            try:
+                cost = (
+                    in_tok * float(rule.get("input", 0.0))
+                    + out_tok * float(rule.get("output", 0.0))
+                    + cr_tok * float(rule.get("cacheRead", 0.0))
+                    + cw_tok * float(rule.get("cacheWrite", 0.0))
+                ) / 1_000_000.0
+            except (TypeError, ValueError):
+                continue
             return round(cost, 8)
     return 0.0
