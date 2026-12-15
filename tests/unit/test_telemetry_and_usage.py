@@ -412,6 +412,48 @@ class TestGatewayTelemetryModule:
             assert call_args.kwargs["headers"]["Authorization"].startswith("Basic ")
             assert len(call_args.kwargs["json"]["batch"]) == 2
 
+    @pytest.mark.asyncio
+    async def test_emit_langfuse_default_skip_clients_skips_synced_clis(self, monkeypatch):
+        from kiro.telemetry import UsageEvent, emit_langfuse
+
+        monkeypatch.delenv("LANGFUSE_SKIP_CLIENTS", raising=False)
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.post = AsyncMock(return_value=Mock(status_code=207))
+
+        with patch("kiro.telemetry.httpx.AsyncClient", return_value=mock_client):
+            for synced_client in ("pi", "claude-cli", "codex"):
+                ev = UsageEvent(
+                    endpoint="/v1/messages",
+                    client=synced_client,
+                    model="claude-sonnet-5.5",
+                    stream=True,
+                    status_code=200,
+                )
+                assert await emit_langfuse(
+                    ev,
+                    host="http://localhost:3000",
+                    public_key="pk-lf-test",
+                    secret_key="sk-lf-test",
+                ) is False
+            mock_client.post.assert_not_called()
+
+            direct_ev = UsageEvent(
+                endpoint="/v1/messages",
+                client="anthropic-sdk",
+                model="claude-sonnet-5.5",
+                stream=False,
+                status_code=200,
+            )
+            assert await emit_langfuse(
+                direct_ev,
+                host="http://localhost:3000",
+                public_key="pk-lf-test",
+                secret_key="sk-lf-test",
+            ) is True
+            mock_client.post.assert_called_once()
+
 
 class TestOneMillionContextAndStoreCap:
     def test_config_defaults_for_1m_context_and_responses_store(self):

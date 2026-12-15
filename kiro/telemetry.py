@@ -218,7 +218,7 @@ async def emit_langfuse(
         return False
 
     if skip_clients is None:
-        raw_skip = os.getenv("LANGFUSE_SKIP_CLIENTS", "pi")
+        raw_skip = os.getenv("LANGFUSE_SKIP_CLIENTS", "pi,claude-cli,codex")
         skip_clients = {item.strip().lower() for item in raw_skip.split(",") if item.strip()}
 
     if event.client.lower() in skip_clients:
