@@ -233,6 +233,7 @@ async def emit_langfuse(
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Basic {auth}",
+        "User-Agent": "kiro-gateway/1.0",
     }
     if lf_cf_id and lf_cf_secret:
         headers["CF-Access-Client-Id"] = lf_cf_id
