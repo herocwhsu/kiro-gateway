@@ -451,8 +451,13 @@ class TestGatewayTelemetryModule:
                 host="http://localhost:3000",
                 public_key="pk-lf-test",
                 secret_key="sk-lf-test",
+                cf_client_id="cf-id-test",
+                cf_client_secret="cf-sec-test",
             ) is True
             mock_client.post.assert_called_once()
+            hdrs = mock_client.post.call_args.kwargs["headers"]
+            assert hdrs["CF-Access-Client-Id"] == "cf-id-test"
+            assert hdrs["CF-Access-Client-Secret"] == "cf-sec-test"
 
 
 class TestOneMillionContextAndStoreCap:

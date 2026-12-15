@@ -207,12 +207,16 @@ async def emit_langfuse(
     host: Optional[str] = None,
     public_key: Optional[str] = None,
     secret_key: Optional[str] = None,
+    cf_client_id: Optional[str] = None,
+    cf_client_secret: Optional[str] = None,
     skip_clients: Optional[Set[str]] = None,
     timeout: float = 3.0,
 ) -> bool:
     lf_host = (host if host is not None else (os.getenv("LANGFUSE_HOST") or os.getenv("LANGFUSE_BASE_URL") or "")).strip().rstrip("/")
     lf_pk = (public_key if public_key is not None else os.getenv("LANGFUSE_PUBLIC_KEY", "")).strip()
     lf_sk = (secret_key if secret_key is not None else os.getenv("LANGFUSE_SECRET_KEY", "")).strip()
+    lf_cf_id = (cf_client_id if cf_client_id is not None else os.getenv("CF_ACCESS_CLIENT_ID", "")).strip()
+    lf_cf_secret = (cf_client_secret if cf_client_secret is not None else os.getenv("CF_ACCESS_CLIENT_SECRET", "")).strip()
 
     if not lf_host or not lf_pk.startswith("pk-lf-") or not lf_sk.startswith("sk-lf-"):
         return False
@@ -226,14 +230,18 @@ async def emit_langfuse(
 
     batch = build_langfuse_batch(event)
     auth = base64.b64encode(f"{lf_pk}:{lf_sk}".encode("utf-8")).decode("ascii")
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Basic {auth}",
+    }
+    if lf_cf_id and lf_cf_secret:
+        headers["CF-Access-Client-Id"] = lf_cf_id
+        headers["CF-Access-Client-Secret"] = lf_cf_secret
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(
                 f"{lf_host}/api/public/ingestion",
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Basic {auth}",
-                },
+                headers=headers,
                 json={"batch": batch},
             )
             if resp.status_code < 300:
