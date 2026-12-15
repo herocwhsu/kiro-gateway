@@ -459,6 +459,21 @@ class TestGatewayTelemetryModule:
             assert hdrs["CF-Access-Client-Id"] == "cf-id-test"
             assert hdrs["CF-Access-Client-Secret"] == "cf-sec-test"
 
+            mock_client.post.reset_mock()
+            assert await emit_langfuse(
+                direct_ev,
+                host="https://langfuse.example.com",
+                public_key="pk-lf-test",
+                secret_key="sk-lf-test",
+                cf_client_id="cf-id-test",
+                cf_client_secret="cf-sec-test",
+                api_mode="otel",
+            ) is True
+            mock_client.post.assert_called_once()
+            assert mock_client.post.call_args.args[0] == "https://langfuse.example.com/api/public/otel/v1/traces"
+            assert mock_client.post.call_args.kwargs["headers"]["x-langfuse-ingestion-version"] == "4"
+            assert "resourceSpans" in mock_client.post.call_args.kwargs["json"]
+
 
 class TestOneMillionContextAndStoreCap:
     def test_config_defaults_for_1m_context_and_responses_store(self):

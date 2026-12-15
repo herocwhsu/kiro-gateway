@@ -201,6 +201,72 @@ def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
     ]
 
 
+def build_langfuse_otlp(event: UsageEvent) -> Dict[str, Any]:
+    """Build an OTLP/HTTP JSON payload for Langfuse v4 /api/public/otel/v1/traces."""
+    trace_id = uuid.uuid4().hex
+    span_id = uuid.uuid4().hex[:16]
+    end_ns = int(datetime.now(timezone.utc).timestamp() * 1_000_000_000)
+    dur_ns = int(max(0.0, event.duration_ms) * 1_000_000)
+    start_ns = max(0, end_ns - dur_ns)
+    model_name = (
+        f"kiro/{event.model}"
+        if event.model and not event.model.startswith("kiro/")
+        else (event.model or "kiro/unknown")
+    )
+    level = "ERROR" if event.status_code >= 400 or event.error else "DEFAULT"
+    cost_usd = estimate_cost_usd(event.model, event.input_tokens, event.output_tokens)
+    tags = [
+        "kiro-gateway",
+        f"client:{event.client}",
+        f"endpoint:{event.endpoint}",
+        f"model:{event.model}",
+    ]
+    if event.truncated:
+        tags.append("truncated")
+
+    attrs: list[Dict[str, Any]] = [
+        {"key": "langfuse.observation.type", "value": {"stringValue": "generation"}},
+        {"key": "langfuse.trace.name", "value": {"stringValue": f"kiro-gateway:{event.client}"}},
+        {"key": "langfuse.trace.tags", "value": {"arrayValue": {"values": [{"stringValue": t} for t in tags]}}},
+        {"key": "langfuse.observation.model.name", "value": {"stringValue": model_name}},
+        {"key": "langfuse.observation.level", "value": {"stringValue": level}},
+        {
+            "key": "langfuse.observation.usage_details",
+            "value": {"stringValue": json.dumps({"input": event.input_tokens, "output": event.output_tokens})},
+        },
+        {"key": "langfuse.observation.metadata.source", "value": {"stringValue": "kiro-gateway"}},
+        {"key": "langfuse.observation.metadata.endpoint", "value": {"stringValue": event.endpoint}},
+        {"key": "langfuse.observation.metadata.client", "value": {"stringValue": event.client}},
+        {"key": "langfuse.observation.metadata.status_code", "value": {"intValue": str(event.status_code)}},
+        {"key": "langfuse.observation.metadata.credits_used", "value": {"doubleValue": float(event.credits_used or 0.0)}},
+    ]
+    if cost_usd > 0:
+        attrs.append({
+            "key": "langfuse.observation.cost_details",
+            "value": {"stringValue": json.dumps({"total": cost_usd})},
+        })
+    if event.error:
+        attrs.append({"key": "langfuse.observation.metadata.error", "value": {"stringValue": event.error[:500]}})
+
+    return {
+        "resourceSpans": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "kiro-gateway"}}]},
+            "scopeSpans": [{
+                "scope": {"name": "kiro-gateway/telemetry"},
+                "spans": [{
+                    "traceId": trace_id,
+                    "spanId": span_id,
+                    "name": f"kiro:{event.endpoint}",
+                    "kind": 1,
+                    "startTimeUnixNano": str(start_ns),
+                    "endTimeUnixNano": str(end_ns),
+                    "attributes": attrs,
+                }],
+            }],
+        }]
+    }
+
+
 async def emit_langfuse(
     event: UsageEvent,
     *,
@@ -209,6 +275,7 @@ async def emit_langfuse(
     secret_key: Optional[str] = None,
     cf_client_id: Optional[str] = None,
     cf_client_secret: Optional[str] = None,
+    api_mode: Optional[str] = None,
     skip_clients: Optional[Set[str]] = None,
     timeout: float = 3.0,
 ) -> bool:
@@ -217,6 +284,8 @@ async def emit_langfuse(
     lf_sk = (secret_key if secret_key is not None else os.getenv("LANGFUSE_SECRET_KEY", "")).strip()
     lf_cf_id = (cf_client_id if cf_client_id is not None else os.getenv("CF_ACCESS_CLIENT_ID", "")).strip()
     lf_cf_secret = (cf_client_secret if cf_client_secret is not None else os.getenv("CF_ACCESS_CLIENT_SECRET", "")).strip()
+    raw_mode = (api_mode if api_mode is not None else os.getenv("LANGFUSE_API_MODE", "ingestion")).strip().lower()
+    use_otel = raw_mode in ("otel", "v4")
 
     if not lf_host or not lf_pk.startswith("pk-lf-") or not lf_sk.startswith("sk-lf-"):
         return False
@@ -228,7 +297,6 @@ async def emit_langfuse(
     if event.client.lower() in skip_clients:
         return False
 
-    batch = build_langfuse_batch(event)
     auth = base64.b64encode(f"{lf_pk}:{lf_sk}".encode("utf-8")).decode("ascii")
     headers = {
         "Content-Type": "application/json",
@@ -238,12 +306,21 @@ async def emit_langfuse(
     if lf_cf_id and lf_cf_secret:
         headers["CF-Access-Client-Id"] = lf_cf_id
         headers["CF-Access-Client-Secret"] = lf_cf_secret
+
+    if use_otel:
+        headers["x-langfuse-ingestion-version"] = "4"
+        url = f"{lf_host}/api/public/otel/v1/traces"
+        payload = build_langfuse_otlp(event)
+    else:
+        url = f"{lf_host}/api/public/ingestion"
+        payload = {"batch": build_langfuse_batch(event)}
+
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(
-                f"{lf_host}/api/public/ingestion",
+                url,
                 headers=headers,
-                json={"batch": batch},
+                json=payload,
             )
             if resp.status_code < 300:
                 return True
