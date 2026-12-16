@@ -128,6 +128,7 @@ def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
 
     tags = [
         "kiro-gateway",
+        f"harness:{event.client}",
         f"client:{event.client}",
         f"endpoint:{event.endpoint}",
         f"model:{event.model}",
@@ -217,6 +218,7 @@ def build_langfuse_otlp(event: UsageEvent) -> Dict[str, Any]:
     cost_usd = estimate_cost_usd(event.model, event.input_tokens, event.output_tokens)
     tags = [
         "kiro-gateway",
+        f"harness:{event.client}",
         f"client:{event.client}",
         f"endpoint:{event.endpoint}",
         f"model:{event.model}",
