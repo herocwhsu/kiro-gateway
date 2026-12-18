@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "project": {
+    "name": "kiro-gateway"
+  },
+  "stack": ["python"],
+  "skills": [],
+  "semgrep": {
+    "extends": ["python"],
+    "exclude": ["tests/**"]
+  },
+  "verify": [
+    ".venv/bin/pytest tests/unit -q"
+  ]
+}
