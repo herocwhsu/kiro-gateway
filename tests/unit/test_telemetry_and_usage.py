@@ -820,7 +820,7 @@ class TestLangfuseCostEstimation:
     def test_pricing_supports_external_catalog_file_and_gemini_models(self, tmp_path):
         from kiro.pricing import estimate_cost_usd
 
-        # Built-in defaults match pi-workflow/catalog.json Gemini rates
+        # Built-in defaults match h2-workflow/catalog.json Gemini rates
         assert estimate_cost_usd("gemini-4-hydrogen", 1_000_000, 100_000, 200_000) == pytest.approx(2.265)
         assert estimate_cost_usd("gemini-4-neon-h", 100_000, 10_000, 50_000) == pytest.approx(0.305)
 

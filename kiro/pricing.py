@@ -2,7 +2,7 @@
 """Model pricing estimation for Kiro Gateway telemetry.
 
 Loads pricing rules from an optional external catalog file (`PRICING_CATALOG_FILE`,
-matching `pi-workflow/catalog.json`'s `pricing` schema) and falls back to the
+matching `h2-workflow/catalog.json`'s `pricing` schema) and falls back to the
 built-in default rules below so standalone gateway deployments work offline.
 """
 
